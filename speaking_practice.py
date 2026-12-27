@@ -10,29 +10,30 @@ transcribes the recording and gives feedback; everything is saved to a file.
 
 import argparse
 import json
-import os
+import mimetypes
+import shlex
+import shutil
 import sys
 import tempfile
-import threading
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-import sounddevice as sd
-import soundfile as sf
-from dotenv import load_dotenv
 from google import genai
+from google.genai import errors
 from google.genai import types
 
-SAMPLE_RATE = 16_000  # 16 kHz mono is what Gemini downsamples to anyway
-DEFAULT_MODEL = "gemini-2.5-flash"
+from common import (DEFAULT_MODEL, OUTPUT_DIR, SAMPLE_RATE, get_client,
+                    record_until_enter, save_wav)
 
 SYSTEM_PROMPT = """\
 You are an experienced Dutch language teacher coaching a learner who is \
 preparing for the CEFR B1 speaking exam (e.g. Inburgering / NT2 Programma I).
 
-You receive: (1) a Dutch text, (2) a question about that text, and \
-(3) an audio recording of the learner answering the question out loud.
+You receive: (1) a Dutch text and/or an image (e.g. a photo or picture the \
+learner must talk about), (2) a question about it, and (3) an audio recording \
+of the learner answering the question out loud. Either the text or the image \
+may be missing. If there is an image, check that the answer matches what is \
+really in it.
 
 Do the following:
 1. Put an exact transcript of what the learner said in the "transcript" field \
@@ -59,50 +60,58 @@ Use clear headings and plain text/markdown.
 """
 
 
-def record_until_enter() -> np.ndarray:
-    """Record mono audio from the default mic until the user presses Enter."""
-    chunks: list[np.ndarray] = []
-
-    def callback(indata, frames, time_info, status):
-        if status:
-            print(f"[audio] {status}", file=sys.stderr)
-        chunks.append(indata.copy())
-
-    input("Press Enter to START recording...")
-    with sd.InputStream(
-        samplerate=SAMPLE_RATE, channels=1, dtype="int16", callback=callback
-    ):
-        stop = threading.Event()
-        threading.Thread(
-            target=lambda: (input("Recording... press Enter to STOP.\n"), stop.set()),
-            daemon=True,
-        ).start()
-        stop.wait()
-
-    if not chunks:
-        sys.exit("No audio recorded.")
-    return np.concatenate(chunks)
+def build_user_prompt(text: str, question: str, n_images: int) -> str:
+    parts = []
+    if text:
+        parts.append(f"## Text\n{text.strip()}")
+    if n_images:
+        parts.append(f"## Images\n{n_images} image(s) attached, in the order given.")
+    parts.append(f"## Question\n{question.strip()}")
+    parts.append("The learner's spoken answer is in the attached audio.")
+    return "\n\n".join(parts)
 
 
-def save_wav(audio: np.ndarray, path: Path) -> None:
-    sf.write(path, audio, SAMPLE_RATE, subtype="PCM_16")
+def load_image(path: Path) -> types.Part:
+    mime = mimetypes.guess_type(path.name)[0]
+    if not mime or not mime.startswith("image/"):
+        sys.exit(f"{path} doesn't look like an image file.")
+    return types.Part.from_bytes(data=path.read_bytes(), mime_type=mime)
 
 
-def build_user_prompt(text: str, question: str) -> str:
-    return (
-        f"## Text\n{text.strip()}\n\n"
-        f"## Question\n{question.strip()}\n\n"
-        "The learner's spoken answer is in the attached audio."
-    )
+def parse_image_paths(raw: str) -> list[Path]:
+    """Parse comma- and/or space-separated paths (quotes and drag-and-drop escapes ok)."""
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = [raw]
+    paths: list[Path] = []
+    for token in tokens:
+        whole = Path(token).expanduser()
+        # A token that is a real file stays whole (filenames may contain commas).
+        pieces = [token] if whole.is_file() else token.split(",")
+        paths += [Path(x.strip()).expanduser() for x in pieces if x.strip()]
+    missing = [str(x) for x in paths if not x.is_file()]
+    if missing:
+        sys.exit("Image not found: " + ", ".join(missing))
+    return paths
+
+
+def ask_image_paths() -> list[Path]:
+    """Prompt for optional image paths, separated by commas (drag-and-drop works)."""
+    raw = input("Image path(s), comma separated (optional, Enter to skip): ").strip()
+    return parse_image_paths(raw) if raw else []
 
 
 def get_feedback(client: genai.Client, model: str, text: str, question: str,
-                 audio_path: Path) -> tuple[str, str]:
+                 audio_path: Path, image_paths: list[Path] | None = None) -> tuple[str, str]:
+    image_paths = image_paths or []
+    contents: list = [build_user_prompt(text, question, len(image_paths))]
+    contents += [load_image(path) for path in image_paths]
     uploaded = client.files.upload(file=str(audio_path))
     try:
         response = client.models.generate_content(
             model=model,
-            contents=[build_user_prompt(text, question), uploaded],
+            contents=contents + [uploaded],
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
                 temperature=0.3,
@@ -129,14 +138,19 @@ def get_feedback(client: genai.Client, model: str, text: str, question: str,
 
 
 def read_multiline(prompt: str) -> str:
-    """Read lines until Ctrl-D (EOF); blank lines inside the text are kept."""
-    print(f"{prompt} (finish with Ctrl-D on a new line)")
+    """Read lines until an empty line (or Ctrl-D). Leading blank lines are ignored."""
+    print(f"{prompt} (press Enter on an empty line to finish)")
     lines: list[str] = []
     while True:
         try:
-            lines.append(input())
+            line = input()
         except EOFError:
             break
+        if not line.strip():
+            if lines:
+                break
+            continue
+        lines.append(line)
     print()
     return "\n".join(lines).strip()
 
@@ -145,21 +159,20 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Interactive Dutch B1 speaking practice.")
     p.add_argument("-o", "--output", type=Path,
                    help="Feedback file (default: outputs/feedback_<timestamp>.txt)")
+    p.add_argument("-i", "--image", type=Path, nargs="+",
+                   help="One or more images to talk about (skips the image prompt)")
     p.add_argument("--save-audio", type=Path,
                    help="Keep the recording at this path (default: discarded)")
     p.add_argument("--model", default=DEFAULT_MODEL,
                    help=f"Gemini model (default: {DEFAULT_MODEL})")
     args = p.parse_args()
 
-    load_dotenv()  # reads GEMINI_API_KEY from .env
+    client = get_client()
 
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        sys.exit("Set GEMINI_API_KEY (get one at https://aistudio.google.com/apikey).")
-
-    text = read_multiline("Paste the Dutch text")
-    if not text:
-        sys.exit("No text given.")
+    image_paths = args.image or ask_image_paths()
+    text = read_multiline("Paste the Dutch text" + (" (optional with images)" if image_paths else ""))
+    if not text and not image_paths:
+        sys.exit("Give a text, at least one image, or both.")
     question = input("Question about the text: ").strip()
     if not question:
         sys.exit("No question given.")
@@ -171,13 +184,20 @@ def main() -> None:
         save_wav(audio, audio_path)
         print(f"Recorded {len(audio) / SAMPLE_RATE:.1f}s of audio. Getting feedback...")
 
-        client = genai.Client(api_key=api_key)
-        transcript, feedback = get_feedback(client, args.model, text, question, audio_path)
+        try:
+            transcript, feedback = get_feedback(client, args.model, text, question, audio_path, image_paths)
+        except errors.APIError as e:
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            kept = OUTPUT_DIR / f"failed_{datetime.now():%Y%m%d_%H%M%S}.wav"
+            shutil.copy(audio_path, kept)
+            sys.exit(f"\nGemini API error: {e}\nYour recording was kept at {kept}")
 
-    out = args.output or Path("outputs") / f"feedback_{datetime.now():%Y%m%d_%H%M%S}.txt"
+    out = args.output or OUTPUT_DIR / f"feedback_{datetime.now():%Y%m%d_%H%M%S}.txt"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
-        f"TEXT:\n{text}\n\nQUESTION:\n{question}\n\n"
+        (f"IMAGES:\n" + "\n".join(map(str, image_paths)) + "\n\n" if image_paths else "")
+        + (f"TEXT:\n{text}\n\n" if text else "")
+        + f"QUESTION:\n{question}\n\n"
         f"ANSWER (TRANSCRIPT):\n{transcript}\n\n"
         f"FEEDBACK:\n{feedback}\n",
         encoding="utf-8",
@@ -186,4 +206,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nCancelled.")
+
+# Ik maak graag mijn huiswerk op slaapkamer. waar maakt u graag uw huiswerk maaken? vertel op waarom?
+
+
+# Ik neem elke dag twee keer pauzen op mijn werk. Hoe vaak neemt u pauzen? Vertel ook wat u dan doet?
